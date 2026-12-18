@@ -7,7 +7,7 @@ Derived from the Blueair cloud API sku-configurations endpoint
 _NAME_TO_SKUS: dict[str, list[str]] = {
     "Blueair 2-in-1 Purify + Humidify": ["111810", "111811", "112663", "112956"],
     "Blueair Air Purifier + Humidifier 2-in-1 Pro": ["113825", "113826", "113827", "114614"],
-    "Blueair Blue Pure 211i Max": ["109556", "110035", "110059"],
+    "Blueair Blue Pure 211i Max": ["109556", "110035", "110059", "115334"],
     "Blueair Blue Pure 211i Max (3650i)": [
         "109886",
         "110175",

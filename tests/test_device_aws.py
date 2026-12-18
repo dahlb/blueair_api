@@ -1472,6 +1472,16 @@ class ModelNameTest(DeviceAwsTestBase):
         await self.device.refresh()
         assert self.device.model_name == "Blueair Blue Pure 311i Max"
 
+    async def test_211i_max_sku_115334(self) -> None:
+        """211i Max SKU 115334 resolves to Blueair Blue Pure 211i Max.
+
+        Regression for ha_blueair#498 — newer 211i Max units report this
+        SKU and were previously shown as an unknown model.
+        """
+        query_dict(self.device_info_helper.info, "configuration.di")["sku"] = "115334"
+        await self.device.refresh()
+        assert self.device.model_name == "Blueair Blue Pure 211i Max"
+
     async def test_unknown_sku(self) -> None:
         """Completely unknown SKU falls back to 'Unknown (sku)'."""
         query_dict(self.device_info_helper.info, "configuration.di")["sku"] = "999999"
