@@ -133,7 +133,6 @@ Other options:
 
 ***
 
-
 [commits-shield]: https://img.shields.io/github/commit-activity/y/dahlb/blueair_api.svg?style=for-the-badge
 [commits]: https://github.com/dahlb/blueair_api/commits/main
 [license-shield]: https://img.shields.io/github/license/dahlb/blueair_api.svg?style=for-the-badge
