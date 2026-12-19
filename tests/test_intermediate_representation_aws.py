@@ -222,3 +222,15 @@ class ParseJsonTest(TestCase):
             "one": FakeObjectType(a="1", extra_fields={"e": 1}),
             "two": FakeObjectType(a="2", extra_fields={"e": 2}),
         }
+
+    def test_missing_name_falls_back_to_key(self) -> None:
+        d = ir.parse_json(
+            ir.Sensor,
+            {"rt5s": {"i": 0, "e": False, "fe": True, "ot": "RT5s", "tn": "t", "ttl": -1}},
+        )
+        assert d["rt5s"].n == "rt5s"
+        assert d["rt5s"].tf is None
+
+    def test_missing_required_field_falls_back_to_none(self) -> None:
+        d = ir.parse_json(FakeObjectType, {"one": {"e": 1}})
+        assert d == {"one": FakeObjectType(a=None, extra_fields={"e": 1})}  # type: ignore[arg-type]

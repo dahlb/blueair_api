@@ -1551,6 +1551,24 @@ class ApSubModeLabelsTest(TestCase):
         assert blueair_api.AP_SUB_MODE_LABELS is AP_SUB_MODE_LABELS
 
 
+class IncompleteSchemaTest(DeviceAwsTestBase):
+    """Tests that an incomplete schema entry does not break refresh (ha_blueair#503)."""
+
+    async def test_refresh_with_ds_entry_missing_name(self) -> None:
+        """A ds entry without 'n' must not raise KeyError during refresh."""
+        query_dict(self.device_info_helper.info, "configuration.ds")["rt5s"] = {
+            "sn": ["pm2_5", "rssi"],
+            "tn": "d/fake-uuid/s/5s",
+            "ttl": -1,
+            "ot": "RT5s",
+            "e": False,
+            "i": 5000,
+            "fe": True,
+        }
+        await self.device.refresh()
+        assert self.device.mqtt_sensor_slugs == ["pm2_5", "rssi"]
+
+
 class MqttSensorSlugsTest(DeviceAwsTestBase):
     """Tests that mqtt_sensor_slugs is populated from rt5s.sn."""
 
