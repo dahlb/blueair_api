@@ -46,6 +46,22 @@ def parse_json[T](kls: type[T], jsonobj: MappingType) -> dict[str, T]:
     """Parses a json mapping object to dict.
 
     The key is preserved. The value is parsed as dataclass type kls.
+
+    Blueair schemas are not always complete; some devices omit fields
+    (e.g. a ``ds`` entry without ``n``). A missing ``n`` falls back to the
+    mapping key, and any other missing required field falls back to
+    ``None`` so that one malformed entry does not prevent the device from
+    being set up.
+
+    Args:
+        kls: The dataclass type to parse each mapping value into.
+        jsonobj: The mapping of keys to raw json objects.
+
+    Returns:
+        A dict with the same keys and values parsed as ``kls``.
+
+    Raises:
+        TypeError: If ``kls`` is not a dataclass or a value is not a dict.
     """
     if not dataclasses.is_dataclass(kls):
         raise TypeError(f"{kls} is not a dataclass")
@@ -61,7 +77,18 @@ def parse_json[T](kls: type[T], jsonobj: MappingType) -> dict[str, T]:
             if field.name == "extra_fields":
                 kwargs[field.name] = extra_fields
             elif field.default is dataclasses.MISSING:
-                kwargs[field.name] = extra_fields.pop(field.name)
+                if field.name in extra_fields:
+                    kwargs[field.name] = extra_fields.pop(field.name)
+                else:
+                    fallback = key if field.name == "n" else None
+                    _LOGGER.debug(
+                        "%s entry %s is missing required field %s; using %r",
+                        kls.__name__,
+                        key,
+                        field.name,
+                        fallback,
+                    )
+                    kwargs[field.name] = fallback
             else:
                 kwargs[field.name] = extra_fields.pop(field.name, field.default)
 
