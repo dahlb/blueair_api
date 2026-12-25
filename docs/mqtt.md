@@ -188,6 +188,9 @@ without hardcoding sensor names:
 - `device.apply_state_change(state)` — call from `on_state_change`.  Maps
   each shadow field via `SHADOW_FIELD_MAP` to a `DeviceAws` attribute, with
   humidifier fan-speed remapping (11/37/64 → 1/2/3) applied automatically.
+  After a successful setter write, a contradicting shadow echo for that
+  field is ignored for 5 seconds or until the matching wire value arrives.
+  `refresh()` always applies the REST state and clears pending writes.
 
 The current maps (in `device_aws.py`) cover all sensors and shadow fields
 observed across the supported device fixtures (purifiers, humidifiers,
