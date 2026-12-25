@@ -163,6 +163,7 @@ class DeviceAwsSetterTest(DeviceAwsTestBase):
                 "coolsubmode": fake,
                 "coolfs": fake,
                 "apsubmode": fake,
+                "humsubmode": fake,
                 "fsp0": fake,
             }
         )
@@ -383,6 +384,18 @@ class DeviceAwsSetterTest(DeviceAwsTestBase):
         await self.device.refresh()
         assert self.device.ap_sub_mode == 2
 
+    async def test_hum_sub_mode(self) -> None:
+        # test cache works
+        self.device.hum_sub_mode = None
+        await self.device.set_hum_sub_mode(1)
+        assert self.device.hum_sub_mode == 1
+
+        # test refresh works
+        await self.device.set_hum_sub_mode(2)
+        self.device.hum_sub_mode = None
+        await self.device.refresh()
+        assert self.device.hum_sub_mode == 2
+
     async def test_fan_speed_0(self) -> None:
         # test cache works
         self.device.fan_speed_0 = None
@@ -446,6 +459,7 @@ class EmptyDeviceAwsTest(DeviceAwsTestBase):
             assert device.wick_dry_mode is NotImplemented
             assert device.main_mode is NotImplemented
             assert device.ap_sub_mode is NotImplemented
+            assert device.hum_sub_mode is NotImplemented
             assert device.heat_temp is NotImplemented
             assert device.heat_sub_mode is NotImplemented
             assert device.heat_fan_speed is NotImplemented
@@ -514,6 +528,7 @@ class H35iTest(DeviceAwsTestBase):
             assert device.wick_dry_mode is False
             assert device.main_mode is NotImplemented
             assert device.ap_sub_mode is NotImplemented
+            assert device.hum_sub_mode is NotImplemented
             assert device.heat_temp is NotImplemented
             assert device.heat_sub_mode is NotImplemented
             assert device.heat_fan_speed is NotImplemented
@@ -582,6 +597,7 @@ class H38iTest(DeviceAwsTestBase):
             assert device.wick_dry_mode is False
             assert device.main_mode is NotImplemented
             assert device.ap_sub_mode is NotImplemented
+            assert device.hum_sub_mode is NotImplemented
             assert device.heat_temp is NotImplemented
             assert device.heat_sub_mode is NotImplemented
             assert device.heat_fan_speed is NotImplemented
@@ -650,6 +666,7 @@ class H76iTest(DeviceAwsTestBase):
             assert device.wick_dry_mode is False
             assert device.main_mode is NotImplemented
             assert device.ap_sub_mode is NotImplemented
+            assert device.hum_sub_mode is NotImplemented
             assert device.heat_temp is NotImplemented
             assert device.heat_sub_mode is NotImplemented
             assert device.heat_fan_speed is NotImplemented
@@ -717,6 +734,7 @@ class Max311iTest(DeviceAwsTestBase):
             assert device.wick_dry_mode is NotImplemented
             assert device.main_mode is NotImplemented
             assert device.ap_sub_mode is NotImplemented
+            assert device.hum_sub_mode is NotImplemented
             assert device.heat_temp is NotImplemented
             assert device.heat_sub_mode is NotImplemented
             assert device.heat_fan_speed is NotImplemented
@@ -790,6 +808,7 @@ class T10iTest(DeviceAwsTestBase):
             assert device.cool_sub_mode == 1
             assert device.cool_fan_speed == 11
             assert device.ap_sub_mode == 1
+            assert device.hum_sub_mode is NotImplemented
             assert device.fan_speed_0 == 11
             assert device.temperature_unit == 1
             assert device.mood_brightness is NotImplemented
@@ -869,6 +888,7 @@ class SP4iTest(DeviceAwsTestBase):
             assert device.cool_fan_speed is NotImplemented
             # apsubmode=2 (auto) in the captured shadow.
             assert device.ap_sub_mode == 2
+            assert device.hum_sub_mode is NotImplemented
             # fsp0 is declared in `ds` (sensor schema) but NOT in `dc`
             # (control schema) on SP4i, so refresh() falls back to the
             # sensor history. The fixture's `sensordata` is empty, so
@@ -958,6 +978,7 @@ class Protect7470iTest(DeviceAwsTestBase):
             assert device.cool_sub_mode is NotImplemented
             assert device.cool_fan_speed is NotImplemented
             assert device.ap_sub_mode is NotImplemented
+            assert device.hum_sub_mode is NotImplemented
             assert device.fan_speed_0 == 91
             assert device.temperature_unit is NotImplemented
             assert device.mood_brightness is NotImplemented
@@ -1026,6 +1047,7 @@ class Max211iTest(DeviceAwsTestBase):
             assert device.cool_sub_mode is NotImplemented
             assert device.cool_fan_speed is NotImplemented
             assert device.ap_sub_mode is NotImplemented
+            assert device.hum_sub_mode is NotImplemented
             assert device.fan_speed_0 is None
             assert device.temperature_unit is NotImplemented
             assert device.mood_brightness is NotImplemented
@@ -1094,6 +1116,7 @@ class PetAirProTest(DeviceAwsTestBase):
             assert device.cool_sub_mode is NotImplemented
             assert device.cool_fan_speed is NotImplemented
             assert device.ap_sub_mode == 1.0
+            assert device.hum_sub_mode is NotImplemented
             assert device.fan_speed_0 is None
             assert device.temperature_unit is NotImplemented
             assert device.mood_brightness is NotImplemented
@@ -1162,6 +1185,7 @@ class TwoInOneTest(DeviceAwsTestBase):
             assert device.cool_sub_mode is NotImplemented
             assert device.cool_fan_speed is NotImplemented
             assert device.ap_sub_mode == 1.0
+            assert device.hum_sub_mode == 3
             assert device.fan_speed_0 is None
             assert device.temperature_unit is NotImplemented
             assert device.mood_brightness == 0
@@ -1181,6 +1205,12 @@ class TwoInOneTest(DeviceAwsTestBase):
         # family rather than the default 100.
         await self.device.refresh()
         assert self.device.fan_speed_count == 91
+
+    async def test_mood_brightness_max(self) -> None:
+        # The Pro 2-in-1 (hw='cmb2in1_ii') uses a 3-step mood light
+        # (Off, Warm, Normal, Bright), same scale as the H76i.
+        await self.device.refresh()
+        assert self.device.mood_brightness_max == 3
 
 
 class Combo2in1DH3iTest(DeviceAwsTestBase):
@@ -1242,6 +1272,7 @@ class Combo2in1DH3iTest(DeviceAwsTestBase):
             assert device.cool_sub_mode is NotImplemented
             assert device.cool_fan_speed is NotImplemented
             assert device.ap_sub_mode is NotImplemented
+            assert device.hum_sub_mode is NotImplemented
             assert device.fan_speed_0 is NotImplemented
             assert device.temperature_unit is NotImplemented
             assert device.mood_brightness is NotImplemented
@@ -1261,6 +1292,40 @@ class Combo2in1DH3iTest(DeviceAwsTestBase):
         # family rather than the default 100.
         await self.device.refresh()
         assert self.device.fan_speed_count == 91
+
+    async def test_mood_brightness_max(self) -> None:
+        # The DH3i (hw='s_cmb2in1') is not in the cmb2in1_ii family, so it
+        # keeps the default 0-100 mood-light scale.
+        await self.device.refresh()
+        assert self.device.mood_brightness_max == 100
+
+
+class MoodBrightnessMaxTest(DeviceAwsTestBase):
+    """Tests for DeviceAws.mood_brightness_max hardware detection."""
+
+    async def test_default_scale_when_hw_is_missing(self) -> None:
+        await self.device.refresh()
+        assert self.device.mood_brightness_max == 100
+
+    async def test_h76i_uses_three_step_scale(self) -> None:
+        query_dict(self.device_info_helper.info, "configuration.di")["hw"] = "hum2_l"
+        await self.device.refresh()
+        assert self.device.mood_brightness_max == 3
+
+    async def test_cmb2in1_ii_uses_three_step_scale(self) -> None:
+        query_dict(self.device_info_helper.info, "configuration.di")["hw"] = "cmb2in1_ii"
+        await self.device.refresh()
+        assert self.device.mood_brightness_max == 3
+
+    async def test_cmb2in1_ii_n_uses_three_step_scale(self) -> None:
+        query_dict(self.device_info_helper.info, "configuration.di")["hw"] = "cmb2in1_ii_n"
+        await self.device.refresh()
+        assert self.device.mood_brightness_max == 3
+
+    async def test_other_hardware_keeps_percentage_scale(self) -> None:
+        query_dict(self.device_info_helper.info, "configuration.di")["hw"] = "nb_h_1.0"
+        await self.device.refresh()
+        assert self.device.mood_brightness_max == 100
 
 
 class NullValueTest(DeviceAwsTestBase):
@@ -1318,6 +1383,7 @@ class NullValueTest(DeviceAwsTestBase):
             assert device.cool_sub_mode is NotImplemented
             assert device.cool_fan_speed is NotImplemented
             assert device.ap_sub_mode == 1
+            assert device.hum_sub_mode is NotImplemented
             assert device.fan_speed_0 is None
             assert device.temperature_unit is NotImplemented
             assert device.mood_brightness is NotImplemented
@@ -1363,6 +1429,7 @@ class MiniRestfulAlarmTest(DeviceAwsTestBase):
             assert device.filter_usage_percentage == 3
             assert device.main_mode == 0
             assert device.ap_sub_mode == 1
+            assert device.hum_sub_mode is NotImplemented
             assert device.wifi_working is True
             assert device.sku == "113836"
             assert device.firmware == "1.0.1"
@@ -1731,6 +1798,7 @@ class ApplyStateChangeTest(DeviceAwsTestBase):
                 "wlevel": 3,
                 "fsp0": 64,
                 "tu": 1,
+                "humsubmode": 3,
             }
         )
         assert self.device.night_mode is True
@@ -1746,6 +1814,7 @@ class ApplyStateChangeTest(DeviceAwsTestBase):
         assert self.device.water_level == 3
         assert self.device.fan_speed_0 == 64
         assert self.device.temperature_unit == 1
+        assert self.device.hum_sub_mode == 3
 
     async def test_humidifier_fan_speed_remapped(self) -> None:
         """Humidifier devices remap raw fan speed 11/37/64 → 1/2/3."""
@@ -1948,7 +2017,7 @@ def test_every_aws_setter_stores_an_attribute_of_the_same_name() -> None:
     attributes = {field.name for field in dataclasses.fields(DeviceAws)}
 
     assert {setter.removeprefix("set_") for setter in _aws_setters()} <= attributes
-    assert len(_aws_setters()) == 23
+    assert len(_aws_setters()) == 24
 
 
 @pytest.mark.parametrize("setter", _aws_setters())
