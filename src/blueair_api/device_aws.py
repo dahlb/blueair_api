@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from json import dumps
 from logging import getLogger
 from time import monotonic
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import intermediate_representation_aws as ir
 from .callbacks import CallbacksMixin
@@ -76,10 +76,34 @@ SHADOW_FIELD_MAP: dict[str, str] = {
 # Shadow fields that carry a firmware version, needing int->str decoding.
 _FIRMWARE_SHADOW_FIELDS = frozenset({"cfv", "mfv", "ofv"})
 
-# Seconds to ignore a contradicting MQTT shadow echo after a successful write.
+# Seconds to ignore a stale MQTT echo of the previous value after a write.
 # AWS IoT can push the previous reported value a few milliseconds after a
 # write, before hardware confirmation arrives about 0.6-1.6 s later.
 _PENDING_WRITE_TTL_SECONDS = 5.0
+
+# Sentinel for a pending write that has not ignored any value yet. A real
+# ignored payload can itself be None, False, or 0.
+_NO_IGNORED = object()
+
+
+class _PendingWrite(NamedTuple):
+    """In-flight shadow write used to filter stale MQTT echoes.
+
+    Attributes:
+        expected: Wire value sent by the latest write for this field.
+        previous: Wire value from before the first still-active write.
+        expiry: Monotonic timestamp after which the guard no longer applies.
+        replaced: True when a later write replaced a still-active entry.
+        ignored: Last value ignored by the guard, or ``_NO_IGNORED``.
+        token: Unique id for the write that currently owns this entry.
+    """
+
+    expected: Any
+    previous: Any
+    expiry: float
+    replaced: bool
+    ignored: Any
+    token: int
 
 
 def _decode_firmware_version(value: Any) -> Any:
@@ -268,11 +292,10 @@ class DeviceAws(CallbacksMixin):
 
     mqtt_sensor_slugs: list[str] = field(default_factory=list, repr=False, init=False)
     extra_sensors: dict[str, Any] = field(default_factory=dict, repr=False, init=False)
-    # Raw shadow field -> (wire value, monotonic expiry). Recorded only after
-    # set_device_info() succeeds so a failed write never occupies a slot.
-    _pending_writes: dict[str, tuple[Any, float]] = field(
-        default_factory=dict, repr=False, init=False
-    )
+    # Raw shadow field -> pending write. Recorded before set_device_info()
+    # so an echo that arrives while the HTTP call is in flight is covered.
+    _pending_writes: dict[str, _PendingWrite] = field(default_factory=dict, repr=False, init=False)
+    _pending_write_seq: int = field(default=0, repr=False, init=False)
 
     async def refresh(self) -> None:
         """Fetch the device's current info and sensor state from the API."""
@@ -429,6 +452,9 @@ class DeviceAws(CallbacksMixin):
 
         Per-slug failures are caught and logged so a single bad value
         does not drop the rest of the batch.
+
+        ``fsp0`` uses the same pending-write guard as shadow updates so a
+        5-second sensor reading cannot revert ``set_fan_speed_0()``.
         """
         for slug, value in sensors.items():
             attr = MQTT_SENSOR_FIELD_MAP.get(slug)
@@ -443,7 +469,10 @@ class DeviceAws(CallbacksMixin):
                 self.extra_sensors[slug] = value
                 continue
             try:
-                setattr(self, attr, int(value))
+                sensor_value = int(value)
+                if slug == "fsp0" and self._ignore_stale_shadow_echo("fsp0", sensor_value):
+                    continue
+                setattr(self, attr, sensor_value)
             except TypeError, ValueError:
                 _LOGGER.warning(
                     "MQTT sensor %r (-> %s) has unexpected value %r; skipping this update",
@@ -466,14 +495,15 @@ class DeviceAws(CallbacksMixin):
         Maps shadow field names to DeviceAws attribute names using
         SHADOW_FIELD_MAP. Applies humidifier fan speed remapping.
 
-        After a successful write, a contradicting shadow value for that
-        field is ignored until the pending write is confirmed or expires.
-        Matching wire values clear the pending entry and apply normally.
+        After a write, only a shadow value equal to the previous wire
+        value is ignored. Any other value that differs from the write is
+        applied immediately. An ignored value is kept and applied the next
+        time that field is seen after the guard expires. ``refresh()``
+        always wins and clears pending writes.
 
         Unmapped fields and per-field failures are logged so behavior
         can be diagnosed from logs alone.
         """
-        self._drop_expired_pending_writes()
         ignored_fanspeed = False
         for shadow_field, value in state.items():
             attr = SHADOW_FIELD_MAP.get(shadow_field)
@@ -522,27 +552,53 @@ class DeviceAws(CallbacksMixin):
             elif self.fan_speed == 64:
                 self.fan_speed = 3
 
-    def _drop_expired_pending_writes(self) -> None:
-        """Remove pending writes whose monotonic expiry has passed."""
-        now = monotonic()
-        expired = [
-            shadow_field
-            for shadow_field, (_wire_value, expiry) in self._pending_writes.items()
-            if now >= expiry
-        ]
-        for shadow_field in expired:
-            del self._pending_writes[shadow_field]
+    def _previous_wire_value(self, shadow_field: str) -> Any:
+        """Return the last applied wire value for a writable shadow field.
+
+        Humidifier ``fanspeed`` is stored as a 1/2/3 step, so this converts
+        that step back to the 11/37/64 wire value used by the guard.
+
+        Args:
+            shadow_field: Raw shadow field name, e.g. ``"fanspeed"``.
+
+        Returns:
+            Any: The current wire value for ``shadow_field``.
+        """
+        attr = SHADOW_FIELD_MAP[shadow_field]
+        value = getattr(self, attr)
+        if shadow_field == "fanspeed" and self._is_humidifier:
+            if value == 1:
+                return 11
+            if value == 2:
+                return 37
+            if value == 3:
+                return 64
+        return value
+
+    def _apply_pending_value(self, shadow_field: str, wire_value: Any) -> None:
+        """Write a stored pending-guard value onto the matching attribute.
+
+        Args:
+            shadow_field: Raw shadow field name.
+            wire_value: Wire value to store on the device attribute.
+        """
+        attr = SHADOW_FIELD_MAP[shadow_field]
+        setattr(self, attr, wire_value)
 
     def _ignore_stale_shadow_echo(self, shadow_field: str, wire_value: Any) -> bool:
-        """Return True when a shadow value contradicts an in-flight write.
+        """Return True when a shadow or sensor value is a stale echo.
 
-        A matching wire value clears the pending entry immediately so the
-        confirmation can apply. An expired entry is dropped and the incoming
-        value is allowed through.
+        Only the previous wire value is ignored, unless a later write
+        replaced a still-active entry. In that replaced state every
+        non-matching value is ignored until expiry, and a match is applied
+        without clearing the entry. When an expired entry is seen, any
+        stored ignored value is applied first, then the incoming value is
+        allowed through. The library does not schedule timers, so expiry
+        is handled the next time the field is updated.
 
         Args:
             shadow_field: Raw shadow field name, e.g. ``"nightmode"``.
-            wire_value: Value as delivered on the shadow, before remapping.
+            wire_value: Value as delivered on the wire, before remapping.
 
         Returns:
             bool: True when the value should be ignored for this field.
@@ -550,46 +606,88 @@ class DeviceAws(CallbacksMixin):
         pending = self._pending_writes.get(shadow_field)
         if pending is None:
             return False
-        expected, expiry = pending
-        if monotonic() >= expiry:
+        if monotonic() >= pending.expiry:
+            if pending.ignored is not _NO_IGNORED:
+                self._apply_pending_value(shadow_field, pending.ignored)
             del self._pending_writes[shadow_field]
             return False
-        if wire_value == expected:
-            del self._pending_writes[shadow_field]
+        if wire_value == pending.expected:
+            if not pending.replaced:
+                del self._pending_writes[shadow_field]
             return False
-        _LOGGER.debug(
-            "Ignoring stale shadow echo for %r (got %r, pending %r)",
-            shadow_field,
-            wire_value,
-            expected,
-        )
-        return True
+        if pending.replaced or wire_value == pending.previous:
+            self._pending_writes[shadow_field] = pending._replace(ignored=wire_value)
+            _LOGGER.debug(
+                "Ignoring stale shadow echo for %r (got %r, previous %r, expected %r)",
+                shadow_field,
+                wire_value,
+                pending.previous,
+                pending.expected,
+            )
+            return True
+        del self._pending_writes[shadow_field]
+        return False
 
-    def _record_pending_write(self, shadow_field: str, wire_value: Any) -> None:
-        """Remember a successful write so stale shadow echoes can be ignored.
+    def _record_pending_write(self, shadow_field: str, wire_value: Any) -> int:
+        """Remember a write so stale shadow echoes can be ignored.
+
+        If a still-active entry already exists for the field, the original
+        ``previous`` value is kept and ``replaced`` is set.
 
         Args:
             shadow_field: Raw shadow field name that was written.
             wire_value: Value sent on the wire, not a remapped local step.
+
+        Returns:
+            int: Token that identifies this write.
         """
-        self._pending_writes[shadow_field] = (
-            wire_value,
-            monotonic() + _PENDING_WRITE_TTL_SECONDS,
+        self._pending_write_seq += 1
+        token = self._pending_write_seq
+        previous = self._previous_wire_value(shadow_field)
+        replaced = False
+        existing = self._pending_writes.get(shadow_field)
+        if existing is not None and monotonic() < existing.expiry:
+            previous = existing.previous
+            replaced = True
+        self._pending_writes[shadow_field] = _PendingWrite(
+            expected=wire_value,
+            previous=previous,
+            expiry=monotonic() + _PENDING_WRITE_TTL_SECONDS,
+            replaced=replaced,
+            ignored=_NO_IGNORED,
+            token=token,
         )
+        return token
+
+    def _discard_pending_write(self, shadow_field: str, token: int) -> None:
+        """Remove a pending write only when ``token`` still owns the entry.
+
+        Args:
+            shadow_field: Raw shadow field name.
+            token: Token returned when this write was recorded.
+        """
+        pending = self._pending_writes.get(shadow_field)
+        if pending is not None and pending.token == token:
+            del self._pending_writes[shadow_field]
 
     async def _write_shadow_field(self, shadow_field: str, verb: str, wire_value: Any) -> None:
-        """Write one shadow field and record the pending wire value on success.
+        """Write one shadow field and record the pending wire value first.
 
-        The pending entry is stored only after ``set_device_info()`` returns,
-        so a failed write never occupies ``_pending_writes``.
+        The pending entry is stored before ``set_device_info()`` so an echo
+        that arrives while the HTTP call is in flight is covered. If the
+        call fails, the entry is removed only when this write still owns it.
 
         Args:
             shadow_field: Raw shadow field name to write.
             verb: SenML value key, ``"v"`` or ``"vb"``.
             wire_value: Value to send on the wire.
         """
-        await self.api.set_device_info(self.uuid, shadow_field, verb, wire_value)
-        self._record_pending_write(shadow_field, wire_value)
+        token = self._record_pending_write(shadow_field, wire_value)
+        try:
+            await self.api.set_device_info(self.uuid, shadow_field, verb, wire_value)
+        except BaseException:
+            self._discard_pending_write(shadow_field, token)
+            raise
 
     async def set_brightness(self, value: int) -> None:
         """Set the LED brightness and push the change to the API."""
