@@ -185,9 +185,15 @@ without hardcoding sensor names:
 - `device.apply_sensor_data(sensors)` — call from `on_sensor_data`.  Maps
   each MQTT slug via `MQTT_SENSOR_FIELD_MAP` to a `DeviceAws` attribute and
   casts the value to `int`.  Unknown slugs land in `device.extra_sensors`.
+  An `fsp0` reading uses the same pending-write guard as shadow updates.
 - `device.apply_state_change(state)` — call from `on_state_change`.  Maps
   each shadow field via `SHADOW_FIELD_MAP` to a `DeviceAws` attribute, with
   humidifier fan-speed remapping (11/37/64 → 1/2/3) applied automatically.
+  After a setter write, only a shadow echo equal to the previous wire value
+  is ignored, for 5 seconds or until the matching wire value arrives. Any
+  other value that differs from the write is applied immediately. An ignored
+  value is applied the next time that field is updated after the guard
+  expires. `refresh()` always applies the REST state and clears pending writes.
 
 The current maps (in `device_aws.py`) cover all sensors and shadow fields
 observed across the supported device fixtures (purifiers, humidifiers,

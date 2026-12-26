@@ -3,7 +3,8 @@
 from dataclasses import dataclass, field
 from json import dumps
 from logging import getLogger
-from typing import Any
+from time import monotonic
+from typing import Any, NamedTuple
 
 from . import intermediate_representation_aws as ir
 from .callbacks import CallbacksMixin
@@ -75,6 +76,35 @@ SHADOW_FIELD_MAP: dict[str, str] = {
 
 # Shadow fields that carry a firmware version, needing int->str decoding.
 _FIRMWARE_SHADOW_FIELDS = frozenset({"cfv", "mfv", "ofv"})
+
+# Seconds to ignore a stale MQTT echo of the previous value after a write.
+# AWS IoT can push the previous reported value a few milliseconds after a
+# write, before hardware confirmation arrives about 0.6-1.6 s later.
+_PENDING_WRITE_TTL_SECONDS = 5.0
+
+# Sentinel for a pending write that has not ignored any value yet. A real
+# ignored payload can itself be None, False, or 0.
+_NO_IGNORED = object()
+
+
+class _PendingWrite(NamedTuple):
+    """In-flight shadow write used to filter stale MQTT echoes.
+
+    Attributes:
+        expected: Wire value sent by the latest write for this field.
+        previous: Wire value from before the first still-active write.
+        expiry: Monotonic timestamp after which the guard no longer applies.
+        replaced: True when a later write replaced a still-active entry.
+        ignored: Last value ignored by the guard, or ``_NO_IGNORED``.
+        token: Unique id for the write that currently owns this entry.
+    """
+
+    expected: Any
+    previous: Any
+    expiry: float
+    replaced: bool
+    ignored: Any
+    token: int
 
 
 def _decode_firmware_version(value: Any) -> Any:
@@ -264,6 +294,10 @@ class DeviceAws(CallbacksMixin):
 
     mqtt_sensor_slugs: list[str] = field(default_factory=list, repr=False, init=False)
     extra_sensors: dict[str, Any] = field(default_factory=dict, repr=False, init=False)
+    # Raw shadow field -> pending write. Recorded before set_device_info()
+    # so an echo that arrives while the HTTP call is in flight is covered.
+    _pending_writes: dict[str, _PendingWrite] = field(default_factory=dict, repr=False, init=False)
+    _pending_write_seq: int = field(default=0, repr=False, init=False)
 
     async def refresh(self) -> None:
         """Fetch the device's current info and sensor state from the API."""
@@ -405,6 +439,9 @@ class DeviceAws(CallbacksMixin):
         self.timer_duration = states_safe_get("timdur")
         self.hour_format = states_safe_get("hourformat")
 
+        # refresh() is the source of truth and always wins over an in-flight
+        # write, including after a command that the hardware never applied.
+        self._pending_writes.clear()
         self.publish_updates()
         _LOGGER.debug("refreshed blueair device aws: %s", self)
 
@@ -418,6 +455,9 @@ class DeviceAws(CallbacksMixin):
 
         Per-slug failures are caught and logged so a single bad value
         does not drop the rest of the batch.
+
+        ``fsp0`` uses the same pending-write guard as shadow updates so a
+        5-second sensor reading cannot revert ``set_fan_speed_0()``.
         """
         for slug, value in sensors.items():
             attr = MQTT_SENSOR_FIELD_MAP.get(slug)
@@ -432,7 +472,10 @@ class DeviceAws(CallbacksMixin):
                 self.extra_sensors[slug] = value
                 continue
             try:
-                setattr(self, attr, int(value))
+                sensor_value = int(value)
+                if slug == "fsp0" and self._ignore_stale_shadow_echo("fsp0", sensor_value):
+                    continue
+                setattr(self, attr, sensor_value)
             except TypeError, ValueError:
                 _LOGGER.warning(
                     "MQTT sensor %r (-> %s) has unexpected value %r; skipping this update",
@@ -455,9 +498,16 @@ class DeviceAws(CallbacksMixin):
         Maps shadow field names to DeviceAws attribute names using
         SHADOW_FIELD_MAP. Applies humidifier fan speed remapping.
 
+        After a write, only a shadow value equal to the previous wire
+        value is ignored. Any other value that differs from the write is
+        applied immediately. An ignored value is kept and applied the next
+        time that field is seen after the guard expires. ``refresh()``
+        always wins and clears pending writes.
+
         Unmapped fields and per-field failures are logged so behavior
         can be diagnosed from logs alone.
         """
+        ignored_fanspeed = False
         for shadow_field, value in state.items():
             attr = SHADOW_FIELD_MAP.get(shadow_field)
             if attr is None:
@@ -476,6 +526,10 @@ class DeviceAws(CallbacksMixin):
                     attr,
                 )
                 continue
+            if self._ignore_stale_shadow_echo(shadow_field, value):
+                if shadow_field == "fanspeed":
+                    ignored_fanspeed = True
+                continue
             if shadow_field in _FIRMWARE_SHADOW_FIELDS:
                 value = _decode_firmware_version(value)
             try:
@@ -491,7 +545,9 @@ class DeviceAws(CallbacksMixin):
         # Apply humidifier fan speed remapping (same as refresh).
         # Only remap if the loop above actually set fan_speed to a known
         # raw value; guard against non-int payloads landing on the attr.
-        if "fanspeed" in state and self._is_humidifier:
+        # Skip remapping when the fanspeed echo was ignored as stale so the
+        # optimistic scaled value is left alone.
+        if "fanspeed" in state and not ignored_fanspeed and self._is_humidifier:
             if self.fan_speed == 11:
                 self.fan_speed = 1
             elif self.fan_speed == 37:
@@ -499,15 +555,152 @@ class DeviceAws(CallbacksMixin):
             elif self.fan_speed == 64:
                 self.fan_speed = 3
 
+    def _previous_wire_value(self, shadow_field: str) -> Any:
+        """Return the last applied wire value for a writable shadow field.
+
+        Humidifier ``fanspeed`` is stored as a 1/2/3 step, so this converts
+        that step back to the 11/37/64 wire value used by the guard.
+
+        Args:
+            shadow_field: Raw shadow field name, e.g. ``"fanspeed"``.
+
+        Returns:
+            Any: The current wire value for ``shadow_field``.
+        """
+        attr = SHADOW_FIELD_MAP[shadow_field]
+        value = getattr(self, attr)
+        if shadow_field == "fanspeed" and self._is_humidifier:
+            if value == 1:
+                return 11
+            if value == 2:
+                return 37
+            if value == 3:
+                return 64
+        return value
+
+    def _apply_pending_value(self, shadow_field: str, wire_value: Any) -> None:
+        """Write a stored pending-guard value onto the matching attribute.
+
+        Args:
+            shadow_field: Raw shadow field name.
+            wire_value: Wire value to store on the device attribute.
+        """
+        attr = SHADOW_FIELD_MAP[shadow_field]
+        setattr(self, attr, wire_value)
+
+    def _ignore_stale_shadow_echo(self, shadow_field: str, wire_value: Any) -> bool:
+        """Return True when a shadow or sensor value is a stale echo.
+
+        Only the previous wire value is ignored, unless a later write
+        replaced a still-active entry. In that replaced state every
+        non-matching value is ignored until expiry, and a match is applied
+        without clearing the entry. When an expired entry is seen, any
+        stored ignored value is applied first, then the incoming value is
+        allowed through. The library does not schedule timers, so expiry
+        is handled the next time the field is updated.
+
+        Args:
+            shadow_field: Raw shadow field name, e.g. ``"nightmode"``.
+            wire_value: Value as delivered on the wire, before remapping.
+
+        Returns:
+            bool: True when the value should be ignored for this field.
+        """
+        pending = self._pending_writes.get(shadow_field)
+        if pending is None:
+            return False
+        if monotonic() >= pending.expiry:
+            if pending.ignored is not _NO_IGNORED:
+                self._apply_pending_value(shadow_field, pending.ignored)
+            del self._pending_writes[shadow_field]
+            return False
+        if wire_value == pending.expected:
+            if not pending.replaced:
+                del self._pending_writes[shadow_field]
+            return False
+        if pending.replaced or wire_value == pending.previous:
+            self._pending_writes[shadow_field] = pending._replace(ignored=wire_value)
+            _LOGGER.debug(
+                "Ignoring stale shadow echo for %r (got %r, previous %r, expected %r)",
+                shadow_field,
+                wire_value,
+                pending.previous,
+                pending.expected,
+            )
+            return True
+        del self._pending_writes[shadow_field]
+        return False
+
+    def _record_pending_write(self, shadow_field: str, wire_value: Any) -> int:
+        """Remember a write so stale shadow echoes can be ignored.
+
+        If a still-active entry already exists for the field, the original
+        ``previous`` value is kept and ``replaced`` is set.
+
+        Args:
+            shadow_field: Raw shadow field name that was written.
+            wire_value: Value sent on the wire, not a remapped local step.
+
+        Returns:
+            int: Token that identifies this write.
+        """
+        self._pending_write_seq += 1
+        token = self._pending_write_seq
+        previous = self._previous_wire_value(shadow_field)
+        replaced = False
+        existing = self._pending_writes.get(shadow_field)
+        if existing is not None and monotonic() < existing.expiry:
+            previous = existing.previous
+            replaced = True
+        self._pending_writes[shadow_field] = _PendingWrite(
+            expected=wire_value,
+            previous=previous,
+            expiry=monotonic() + _PENDING_WRITE_TTL_SECONDS,
+            replaced=replaced,
+            ignored=_NO_IGNORED,
+            token=token,
+        )
+        return token
+
+    def _discard_pending_write(self, shadow_field: str, token: int) -> None:
+        """Remove a pending write only when ``token`` still owns the entry.
+
+        Args:
+            shadow_field: Raw shadow field name.
+            token: Token returned when this write was recorded.
+        """
+        pending = self._pending_writes.get(shadow_field)
+        if pending is not None and pending.token == token:
+            del self._pending_writes[shadow_field]
+
+    async def _write_shadow_field(self, shadow_field: str, verb: str, wire_value: Any) -> None:
+        """Write one shadow field and record the pending wire value first.
+
+        The pending entry is stored before ``set_device_info()`` so an echo
+        that arrives while the HTTP call is in flight is covered. If the
+        call fails, the entry is removed only when this write still owns it.
+
+        Args:
+            shadow_field: Raw shadow field name to write.
+            verb: SenML value key, ``"v"`` or ``"vb"``.
+            wire_value: Value to send on the wire.
+        """
+        token = self._record_pending_write(shadow_field, wire_value)
+        try:
+            await self.api.set_device_info(self.uuid, shadow_field, verb, wire_value)
+        except BaseException:
+            self._discard_pending_write(shadow_field, token)
+            raise
+
     async def set_brightness(self, value: int) -> None:
         """Set the LED brightness and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "brightness", "v", value)
+        await self._write_shadow_field("brightness", "v", value)
         self.brightness = value
         self.publish_updates()
 
     async def set_mood_brightness(self, value: int) -> None:
         """Set the mood-light brightness and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "nlbrightness", "v", value)
+        await self._write_shadow_field("nlbrightness", "v", value)
         self.mood_brightness = value
         self.publish_updates()
 
@@ -559,103 +752,103 @@ class DeviceAws(CallbacksMixin):
                 wire_value = 37
             elif value == 3:
                 wire_value = 64
-        await self.api.set_device_info(self.uuid, "fanspeed", "v", wire_value)
+        await self._write_shadow_field("fanspeed", "v", wire_value)
         self.fan_speed = value
         self.publish_updates()
 
     async def set_standby(self, value: bool) -> None:
         """Set standby (whole-device power) and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "standby", "vb", value)
+        await self._write_shadow_field("standby", "vb", value)
         self.standby = value
         self.publish_updates()
 
     async def set_fan_auto_mode(self, fan_auto_mode: bool) -> None:
         """Enable or disable fan auto mode and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "automode", "vb", fan_auto_mode)
+        await self._write_shadow_field("automode", "vb", fan_auto_mode)
         self.fan_auto_mode = fan_auto_mode
         self.publish_updates()
 
     async def set_auto_regulated_humidity(self, value: int) -> None:
         """Set the auto-regulated humidity target and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "autorh", "v", value)
+        await self._write_shadow_field("autorh", "v", value)
         self.auto_regulated_humidity = value
         self.publish_updates()
 
     async def set_humidifier_mode(self, value: bool) -> None:
         """Enable or disable humidification and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "hummode", "vb", value)
+        await self._write_shadow_field("hummode", "vb", value)
         self.humidifier_mode = value
         self.publish_updates()
 
     async def set_combo_mode(self, value: int) -> None:
         """Set the combo device's preset/mode and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "mode", "v", value)
+        await self._write_shadow_field("mode", "v", value)
         self.combo_mode = value
         self.publish_updates()
 
     async def set_child_lock(self, child_lock: bool) -> None:
         """Enable or disable the child lock and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "childlock", "vb", child_lock)
+        await self._write_shadow_field("childlock", "vb", child_lock)
         self.child_lock = child_lock
         self.publish_updates()
 
     async def set_night_mode(self, night_mode: bool) -> None:
         """Enable or disable night mode and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "nightmode", "vb", night_mode)
+        await self._write_shadow_field("nightmode", "vb", night_mode)
         self.night_mode = night_mode
         self.publish_updates()
 
     async def set_wick_dry_mode(self, value: bool) -> None:
         """Enable or disable wick dry mode and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "wickdrys", "vb", value)
+        await self._write_shadow_field("wickdrys", "vb", value)
         self.wick_dry_mode = value
         self.publish_updates()
 
     async def set_germ_shield(self, value: bool) -> None:
         """Enable or disable germ shield and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "germshield", "vb", value)
+        await self._write_shadow_field("germshield", "vb", value)
         self.germ_shield = value
         self.publish_updates()
 
     async def set_main_mode(self, value: int) -> None:
         """Set the main mode (purify/heat/cool) and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "mainmode", "v", value)
+        await self._write_shadow_field("mainmode", "v", value)
         self.main_mode = value
         self.publish_updates()
 
     async def set_heat_temp(self, value: int) -> None:
         """Set the heat target temperature and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "heattemp", "v", value)
+        await self._write_shadow_field("heattemp", "v", value)
         self.heat_temp = value
         self.publish_updates()
 
     async def set_heat_sub_mode(self, value: int) -> None:
         """Set the heat sub-mode and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "heatsubmode", "v", value)
+        await self._write_shadow_field("heatsubmode", "v", value)
         self.heat_sub_mode = value
         self.publish_updates()
 
     async def set_heat_fan_speed(self, value: int) -> None:
         """Set the heat fan speed and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "heatfs", "v", value)
+        await self._write_shadow_field("heatfs", "v", value)
         self.heat_fan_speed = value
         self.publish_updates()
 
     async def set_cool_sub_mode(self, value: int) -> None:
         """Set the cool sub-mode and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "coolsubmode", "v", value)
+        await self._write_shadow_field("coolsubmode", "v", value)
         self.cool_sub_mode = value
         self.publish_updates()
 
     async def set_cool_fan_speed(self, value: int) -> None:
         """Set the cool fan speed and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "coolfs", "v", value)
+        await self._write_shadow_field("coolfs", "v", value)
         self.cool_fan_speed = value
         self.publish_updates()
 
     async def set_ap_sub_mode(self, value: int) -> None:
         """Set the Signature-series preset mode and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "apsubmode", "v", value)
+        await self._write_shadow_field("apsubmode", "v", value)
         self.ap_sub_mode = value
         self.publish_updates()
 
@@ -667,25 +860,25 @@ class DeviceAws(CallbacksMixin):
 
     async def set_fan_speed_0(self, value: int) -> None:
         """Set the raw gear-scale fan speed and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "fsp0", "v", value)
+        await self._write_shadow_field("fsp0", "v", value)
         self.fan_speed_0 = value
         self.publish_updates()
 
     async def set_night_light_brightness(self, value: int) -> None:
         """Set the sunrise / night light stepless brightness (0-100)."""
-        await self.api.set_device_info(self.uuid, "nlstepless", "v", value)
+        await self._write_shadow_field("nlstepless", "v", value)
         self.night_light_brightness = value
         self.publish_updates()
 
     async def set_timer_duration(self, value: int) -> None:
         """Set the sleep / off timer duration in seconds."""
-        await self.api.set_device_info(self.uuid, "timdur", "v", value)
+        await self._write_shadow_field("timdur", "v", value)
         self.timer_duration = value
         self.publish_updates()
 
     async def set_hour_format(self, value: bool) -> None:
         """Set the clock display: False = 12-hour, True = 24-hour."""
-        await self.api.set_device_info(self.uuid, "hourformat", "vb", value)
+        await self._write_shadow_field("hourformat", "vb", value)
         self.hour_format = value
         self.publish_updates()
 
