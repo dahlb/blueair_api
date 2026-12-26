@@ -56,6 +56,7 @@ SHADOW_FIELD_MAP: dict[str, str] = {
     "coolsubmode": "cool_sub_mode",
     "coolfs": "cool_fan_speed",
     "apsubmode": "ap_sub_mode",
+    "humsubmode": "hum_sub_mode",
     "fsp0": "fan_speed_0",
     "tu": "temperature_unit",
     # Mini Restful sunrise / timer fields.
@@ -274,6 +275,7 @@ class DeviceAws(CallbacksMixin):
     cool_sub_mode: AttributeType[int] = None  # api value 1 cool on, 2 cool on with fan auto
     cool_fan_speed: AttributeType[int] = None  # api value 11/37/64/91
     ap_sub_mode: AttributeType[int] = None  # api value 1 manual speed, 2 auto fan speed
+    hum_sub_mode: AttributeType[int] = None  # api value 1 fan, 2 auto, 3 night, 5 skin
     fan_speed_0: AttributeType[int] = None  # api value 11/37/64/91
     temperature_unit: AttributeType[int] = None  # api value of 1 is celsius
     hw: AttributeType[str] = None  # hardware identifier from configuration.di.hw
@@ -422,6 +424,7 @@ class DeviceAws(CallbacksMixin):
         self.cool_sub_mode = states_safe_get("coolsubmode")
         self.cool_fan_speed = states_safe_get("coolfs")
         self.ap_sub_mode = states_safe_get("apsubmode")
+        self.hum_sub_mode = states_safe_get("humsubmode")
         if states_safe_get("fsp0") is NotImplemented:
             self.fan_speed_0 = sensor_data_safe_get("fsp0")
         else:
@@ -711,11 +714,12 @@ class DeviceAws(CallbacksMixin):
     def mood_brightness_max(self) -> int:
         """Max mood-light brightness the hardware supports.
 
-        The H76i (hw='hum2_l') has a 3-step mood light; all other
-        models use a 0-100 percentage scale.
+        The H76i (hw='hum2_l') and 2-in-1 Pro (hw starting with
+        'cmb2in1_ii') have a 3-step mood light; all other models use a
+        0-100 percentage scale.
         """
         hw = self.hw if isinstance(self.hw, str) else ""
-        if hw == "hum2_l":
+        if hw == "hum2_l" or hw.startswith("cmb2in1_ii"):
             return 3
         return 100
 
@@ -846,6 +850,12 @@ class DeviceAws(CallbacksMixin):
         """Set the Signature-series preset mode and push the change to the API."""
         await self._write_shadow_field("apsubmode", "v", value)
         self.ap_sub_mode = value
+        self.publish_updates()
+
+    async def set_hum_sub_mode(self, value: int) -> None:
+        """Set the humidifier sub-mode and push the change to the API."""
+        await self.api.set_device_info(self.uuid, "humsubmode", "v", value)
+        self.hum_sub_mode = value
         self.publish_updates()
 
     async def set_fan_speed_0(self, value: int) -> None:
