@@ -854,7 +854,7 @@ class DeviceAws(CallbacksMixin):
 
     async def set_hum_sub_mode(self, value: int) -> None:
         """Set the humidifier sub-mode and push the change to the API."""
-        await self.api.set_device_info(self.uuid, "humsubmode", "v", value)
+        await self._write_shadow_field("humsubmode", "v", value)
         self.hum_sub_mode = value
         self.publish_updates()
 

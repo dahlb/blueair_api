@@ -272,6 +272,22 @@ class PendingWriteGuardTest(DeviceAwsTestBase):
         assert pending.replaced is True
         assert self.device.night_mode is False
 
+    async def test_stale_humsubmode_echo_is_ignored(self) -> None:
+        await self.device.refresh()
+        self.device.hum_sub_mode = 1
+        await self.device.set_hum_sub_mode(2)
+
+        assert self.device._pending_writes["humsubmode"].expected == 2
+        assert self.device._pending_writes["humsubmode"].previous == 1
+
+        self.device.apply_state_change({"humsubmode": 1})
+        assert self.device.hum_sub_mode == 2
+        assert "humsubmode" in self.device._pending_writes
+
+        self.device.apply_state_change({"humsubmode": 2})
+        assert self.device.hum_sub_mode == 2
+        assert "humsubmode" not in self.device._pending_writes
+
     async def test_stale_fsp0_sensor_reading_is_ignored(self) -> None:
         await self.device.refresh()
         self.device.fan_speed_0 = 51
