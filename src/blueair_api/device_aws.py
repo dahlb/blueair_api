@@ -394,7 +394,7 @@ class DeviceAws(CallbacksMixin):
         self.night_mode = states_safe_get("nightmode")
         self.germ_shield = states_safe_get("germshield")
         self.brightness = states_safe_get("brightness")
-        self.mood_brightness = states_safe_get("nlbrightness")
+        self.mood_brightness = self._public_mood_brightness(states_safe_get("nlbrightness"))
         self.child_lock = states_safe_get("childlock")
         self.water_level = states_safe_get("wlevel")
         self.fan_speed = states_safe_get("fanspeed")
@@ -508,6 +508,7 @@ class DeviceAws(CallbacksMixin):
         can be diagnosed from logs alone.
         """
         ignored_fanspeed = False
+        ignored_nlbrightness = False
         for shadow_field, value in state.items():
             attr = SHADOW_FIELD_MAP.get(shadow_field)
             if attr is None:
@@ -529,6 +530,8 @@ class DeviceAws(CallbacksMixin):
             if self._ignore_stale_shadow_echo(shadow_field, value):
                 if shadow_field == "fanspeed":
                     ignored_fanspeed = True
+                if shadow_field == "nlbrightness":
+                    ignored_nlbrightness = True
                 continue
             if shadow_field in _FIRMWARE_SHADOW_FIELDS:
                 value = _decode_firmware_version(value)
@@ -555,6 +558,11 @@ class DeviceAws(CallbacksMixin):
             elif self.fan_speed == 64:
                 self.fan_speed = 3
 
+        # Report 3-step mood lights on the same 0-100 scale as other models
+        # so level 1 (Warm) stays on for consumers.
+        if "nlbrightness" in state and not ignored_nlbrightness:
+            self.mood_brightness = self._public_mood_brightness(self.mood_brightness)
+
     def _previous_wire_value(self, shadow_field: str) -> Any:
         """Return the last applied wire value for a writable shadow field.
 
@@ -576,6 +584,8 @@ class DeviceAws(CallbacksMixin):
                 return 37
             if value == 3:
                 return 64
+        if shadow_field == "nlbrightness":
+            return self._wire_mood_brightness(value)
         return value
 
     def _apply_pending_value(self, shadow_field: str, wire_value: Any) -> None:
@@ -586,6 +596,8 @@ class DeviceAws(CallbacksMixin):
             wire_value: Wire value to store on the device attribute.
         """
         attr = SHADOW_FIELD_MAP[shadow_field]
+        if shadow_field == "nlbrightness":
+            wire_value = self._public_mood_brightness(wire_value)
         setattr(self, attr, wire_value)
 
     def _ignore_stale_shadow_echo(self, shadow_field: str, wire_value: Any) -> bool:
@@ -699,9 +711,17 @@ class DeviceAws(CallbacksMixin):
         self.publish_updates()
 
     async def set_mood_brightness(self, value: int) -> None:
-        """Set the mood-light brightness and push the change to the API."""
-        await self._write_shadow_field("nlbrightness", "v", value)
-        self.mood_brightness = value
+        """Set the mood-light brightness and push the change to the API.
+
+        ``value`` is on the public 0-100 scale. Three-step hardware receives
+        the matching wire step 0-3.
+
+        Args:
+            value: Requested mood-light brightness, 0-100.
+        """
+        wire_value = self._wire_mood_brightness(value)
+        await self._write_shadow_field("nlbrightness", "v", wire_value)
+        self.mood_brightness = self._public_mood_brightness(wire_value)
         self.publish_updates()
 
     @property
@@ -716,12 +736,70 @@ class DeviceAws(CallbacksMixin):
 
         The H76i (hw='hum2_l') and 2-in-1 Pro (hw starting with
         'cmb2in1_ii') have a 3-step mood light; all other models use a
-        0-100 percentage scale.
+        0-100 percentage scale. ``mood_brightness`` itself is always
+        reported on a 0-100 scale.
         """
         hw = self.hw if isinstance(self.hw, str) else ""
         if hw == "hum2_l" or hw.startswith("cmb2in1_ii"):
             return 3
         return 100
+
+    def _public_mood_brightness(self, value: Any) -> Any:
+        """Return ``mood_brightness`` on the public 0-100 scale.
+
+        Three-step hardware reports 0-3. Map those steps to 0/33/67/100 so
+        Warm (level 1) stays a non-zero reading. Other models already use
+        0-100 and pass through unchanged. ``None`` and ``NotImplemented``
+        pass through.
+
+        Args:
+            value: Wire or stored mood-light value.
+
+        Returns:
+            Any: Public 0-100 brightness, or the original sentinel.
+        """
+        if value is None or value is NotImplemented:
+            return value
+        if self.mood_brightness_max != 3:
+            return value
+        try:
+            step = int(value)
+        except TypeError, ValueError:
+            return value
+        if step <= 0:
+            return 0
+        if step <= 3:
+            return {1: 33, 2: 67, 3: 100}[step]
+        # Already converted to the public percent scale.
+        return min(step, 100)
+
+    def _wire_mood_brightness(self, value: Any) -> Any:
+        """Return the mood-light value to send on the wire.
+
+        Three-step hardware accepts 0-3. Convert a public 0-100 value to
+        the nearest step, keeping any non-zero request on. Other models
+        already use 0-100 and pass through unchanged.
+
+        Args:
+            value: Public mood-light brightness.
+
+        Returns:
+            Any: Wire value for ``nlbrightness``.
+        """
+        if value is None or value is NotImplemented:
+            return value
+        if self.mood_brightness_max != 3:
+            return value
+        try:
+            brightness = int(value)
+        except TypeError, ValueError:
+            return value
+        if brightness <= 0:
+            return 0
+        if brightness <= 3:
+            # A 1-3% request is still on; use the lowest hardware step.
+            return 1
+        return min(3, max(1, round(brightness / 100 * 3)))
 
     @property
     def fan_speed_count(self) -> int:

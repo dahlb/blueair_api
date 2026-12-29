@@ -1328,6 +1328,86 @@ class MoodBrightnessMaxTest(DeviceAwsTestBase):
         assert self.device.mood_brightness_max == 100
 
 
+class ThreeStepMoodBrightnessTest(DeviceAwsTestBase):
+    """Tests for 3-step mood-light conversion onto the public 0-100 scale."""
+
+    def _set_three_step_hardware(self, hw: str = "cmb2in1_ii_n") -> None:
+        query_dict(self.device_info_helper.info, "configuration.di")["hw"] = hw
+
+    def _set_wire_mood_brightness(self, value: int) -> None:
+        for state in self.device_info_helper.info["states"]:
+            if state["n"] == "nlbrightness":
+                state["v"] = value
+                return
+        self.device_info_helper.info["states"].append({"n": "nlbrightness", "v": value})
+
+    def _wire_mood_brightness(self) -> int:
+        for state in self.device_info_helper.info["states"]:
+            if state["n"] == "nlbrightness":
+                return int(state["v"])
+        raise AssertionError("nlbrightness missing from fake device info")
+
+    async def test_refresh_maps_steps_and_keeps_level_one_on(self) -> None:
+        self._set_three_step_hardware()
+        for step, percent in ((0, 0), (1, 33), (2, 67), (3, 100)):
+            self._set_wire_mood_brightness(step)
+            await self.device.refresh()
+            assert self.device.mood_brightness == percent
+            if step:
+                assert self.device.mood_brightness != 0
+
+    async def test_h76i_refresh_maps_three_steps(self) -> None:
+        self._set_three_step_hardware("hum2_l")
+        self._set_wire_mood_brightness(1)
+        await self.device.refresh()
+        assert self.device.mood_brightness == 33
+
+    async def test_shadow_update_maps_three_steps(self) -> None:
+        self._set_three_step_hardware()
+        await self.device.refresh()
+        self.device.apply_state_change({"nlbrightness": 1})
+        assert self.device.mood_brightness == 33
+        self.device.apply_state_change({"nlbrightness": 2})
+        assert self.device.mood_brightness == 67
+        self.device.apply_state_change({"nlbrightness": 3})
+        assert self.device.mood_brightness == 100
+
+    async def test_set_mood_brightness_writes_hardware_steps(self) -> None:
+        self._set_three_step_hardware()
+        await self.device.refresh()
+
+        await self.device.set_mood_brightness(33)
+        assert self.device.mood_brightness == 33
+        assert self._wire_mood_brightness() == 1
+
+        await self.device.set_mood_brightness(67)
+        assert self.device.mood_brightness == 67
+        assert self._wire_mood_brightness() == 2
+
+        await self.device.set_mood_brightness(100)
+        assert self.device.mood_brightness == 100
+        assert self._wire_mood_brightness() == 3
+
+        await self.device.set_mood_brightness(0)
+        assert self.device.mood_brightness == 0
+        assert self._wire_mood_brightness() == 0
+
+        await self.device.set_mood_brightness(2)
+        assert self.device.mood_brightness == 33
+        assert self._wire_mood_brightness() == 1
+
+    async def test_percentage_models_keep_raw_mood_brightness(self) -> None:
+        query_dict(self.device_info_helper.info, "configuration.di")["hw"] = "nb_h_1.0"
+        self._set_wire_mood_brightness(40)
+        await self.device.refresh()
+        assert self.device.mood_brightness_max == 100
+        assert self.device.mood_brightness == 40
+
+        await self.device.set_mood_brightness(68)
+        assert self.device.mood_brightness == 68
+        assert self._wire_mood_brightness() == 68
+
+
 class NullValueTest(DeviceAwsTestBase):
     """Tests for TwoInOne."""
 

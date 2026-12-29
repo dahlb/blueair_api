@@ -30,7 +30,9 @@ a lot of this is based on [hass-blueair](https://github.com/aijayadams/hass-blue
   names via a built-in lookup table.
 - **Per-device hardware detection** — `mood_brightness_max` and
   `fan_speed_count` adapt automatically based on the device's hardware
-  identifier.
+  identifier. Three-step mood lights still report `mood_brightness_max`
+  of 3, but `mood_brightness` is exposed on a 0-100 scale so level 1
+  reads as on.
 
 ## Sessions, Authentication and Errors
 
